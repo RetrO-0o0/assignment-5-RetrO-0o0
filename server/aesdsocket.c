@@ -8,11 +8,16 @@
 #include <signal.h>
 #include <errno.h>
 #include <stdbool.h>
+#include <fcntl.h>
+#include <arpa/inet.h>
+#include <syslog.h>
+
 
 #define PORT    "9000"
 #define BACKLOG 10
 
 volatile sig_atomic_t exit_requested = 0;
+char newline = '\n';
 
 void signal_handler(int signal)
 {
@@ -23,17 +28,17 @@ void signal_handler(int signal)
 
 int main(int argc, char* argv[])
 {
-    // bool daemon_mode = false;
+    bool daemon_mode = false;
 
-    // if (argc == 2 && strcmp(argv[1], "-d") == 0)
-    // {
-    //     daemon_mode = true;
-    // }
-    // else
-    // {
-    //     fprintf(stderr, "Usage: aesdsocket [-d]\n");
-    //     return -1;
-    // }
+    if (argc == 2 && strcmp(argv[1], "-d") == 0)
+    {
+        daemon_mode = true;
+    }
+    else if (argc > 2)
+    {
+        fprintf(stderr, "Usage: aesdsocket [-d]\n");
+        return -1;
+    }
 
     int status;
     int sockfd;
@@ -78,10 +83,24 @@ int main(int argc, char* argv[])
         return -1;
     }
 
-    // if (argv[1] == "-d")
-    // {
-    //     daemon stuff;
-    // }
+    if (daemon_mode)
+    {
+        freeaddrinfo(res);
+
+        pid_t pid = fork();
+
+        if (pid < 0)
+        {
+            perror("fork() failed!");
+            close(sockfd);
+            return -1;
+        }
+        else if (pid > 0)
+        {
+            close(sockfd);
+            return 0;
+        }
+    }
     
     if (listen(sockfd, BACKLOG) == -1)
     {
@@ -106,13 +125,27 @@ int main(int argc, char* argv[])
         return -1;
     }
 
+    int fd = open("/var/tmp/aesdsocketdata", O_APPEND | O_CREAT | O_RDWR, S_IRWXU | S_IRWXG | S_IRWXO);
+    if (fd == -1)
+    {
+        perror("could't open /var/tmp/aesdsocketdata");
+        close(sockfd);
+        freeaddrinfo(res);
+        return -1;
+    }
+
     while(!exit_requested)
     {
         int clientfd;
-        struct sockaddr clientaddr;
+        struct sockaddr_in clientaddr;
         socklen_t addrlen = sizeof(clientaddr);
     
-        clientfd = accept(sockfd, &clientaddr, &addrlen);
+        clientfd = accept(sockfd, (struct sockaddr *)&clientaddr, &addrlen);
+
+        char* ip = inet_ntoa(clientaddr.sin_addr);
+
+        syslog(LOG_INFO, "Accepted connection from %s", ip);
+
         if (clientfd == -1)
         {
             if (errno == EINTR && exit_requested)
@@ -122,7 +155,7 @@ int main(int argc, char* argv[])
                 continue;
 
             perror("accept() failed!\n");
-            continue;
+            break;
         }
 
         while (!exit_requested)
@@ -142,7 +175,7 @@ int main(int argc, char* argv[])
                     continue;
                 
                 perror("recv() failed!");
-                continue;
+                break;
             }
             
             
@@ -150,19 +183,45 @@ int main(int argc, char* argv[])
             {
                 if (buffer[i] == '\n')
                 {
-                    printf("\n");
+                    write(fd, &newline, 1);
                     continue;
                 }
                 else
                 {
-                    printf("%c", buffer[i]);
+                    write(fd, &buffer[i], 1);
                 }
             }
+
+            memset(&buffer, 0, 1024);
+
+            int bytes_read;
+            lseek(fd, 0, SEEK_SET);
+            while ((bytes_read = read(fd, buffer, 1024)) > 0)
+            {
+                if (send(clientfd, &buffer, bytes_read, 0) == -1)
+                {
+                    perror("send() failed!");
+                    break;
+                }
+            }
+            if (bytes_read == -1)
+            {
+                if (errno == EINTR)
+                    continue;
+
+                perror("reading from file failed!");
+
+                break;
+            }
         }
+
+        syslog(LOG_INFO, "Closed connection from %s", ip);
 
         close(clientfd);
     }
 
+    close(fd);
+    remove("/var/tmp/aesdsocketdata");
     close(sockfd);
     freeaddrinfo(res);
     return 0;
