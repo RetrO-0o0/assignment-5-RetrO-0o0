@@ -11,6 +11,7 @@
 #include <fcntl.h>
 #include <arpa/inet.h>
 #include <syslog.h>
+#include <stdlib.h>
 
 
 #define PORT    "9000"
@@ -28,6 +29,8 @@ void signal_handler(int signal)
 
 int main(int argc, char* argv[])
 {
+    openlog("aesdsocket", LOG_PID, LOG_USER);
+
     bool daemon_mode = false;
 
     if (argc == 2 && strcmp(argv[1], "-d") == 0)
@@ -142,32 +145,37 @@ int main(int argc, char* argv[])
     
         clientfd = accept(sockfd, (struct sockaddr *)&clientaddr, &addrlen);
 
-        char* ip = inet_ntoa(clientaddr.sin_addr);
-
-        syslog(LOG_INFO, "Accepted connection from %s", ip);
-
+        
+        
         if (clientfd == -1)
         {
             if (errno == EINTR && exit_requested)
-                break;
-
+            break;
+            
             else if (errno == EINTR)
-                continue;
-
+            continue;
+            
             perror("accept() failed!\n");
             break;
         }
 
+        char* ip = inet_ntoa(clientaddr.sin_addr);
+        syslog(LOG_INFO, "Accepted connection from %s", ip);
+
+        char* packet_buffer = NULL;
+        size_t packet_size = 0;
+        size_t packet_capacity = 0;
+        
         while (!exit_requested)
         {
             char buffer[1024];
 
-            ssize_t n = recv(clientfd, buffer, sizeof(buffer), 0);
+            ssize_t bytes_received = recv(clientfd, buffer, sizeof(buffer), 0);
 
-            if (n == 0)
+            if (bytes_received == 0)
                 break;
 
-            if (n == -1)
+            if (bytes_received == -1)
             {
                 if (errno == EINTR && exit_requested)
                     break;
@@ -178,44 +186,115 @@ int main(int argc, char* argv[])
                 break;
             }
             
-            
-            for (int i = 0; i < n; i++)
+            for (int i = 0; i < bytes_received; i++)
             {
+                if (packet_size == packet_capacity)
+                {
+                    ssize_t new_capacity = packet_capacity == 0 ? 1024 : packet_capacity * 2;
+
+                    char* temp = realloc(packet_buffer, new_capacity);
+
+                    if (temp == NULL)
+                    {
+                        perror("buffer allocation failed!");
+
+                        free(packet_buffer);
+                        close(fd);
+                        close(sockfd);
+                        close(clientfd);
+                        freeaddrinfo(res);
+
+                        return -1;
+                    }
+
+                    packet_buffer = temp;
+                    packet_capacity = new_capacity;
+                }
+
                 if (buffer[i] == '\n')
                 {
-                    write(fd, &newline, 1);
+                    packet_buffer[packet_size++] = '\n';
+
+                    size_t total_written = 0;
+                    while (total_written < packet_size)
+                    {
+                        ssize_t bytes_written = write(fd, packet_buffer + total_written, packet_size - total_written);
+
+                        if (bytes_written == -1)
+                        {
+                            if (errno == EINTR)
+                            {
+                                continue;
+                            }
+                            
+                            perror("write() failed!");
+                            break;
+                        }
+
+                        if (bytes_written == 0)
+                        {
+                            break;
+                        }
+
+                        total_written += bytes_written;
+                    }
+                    
+
+                    packet_size = 0;
+
+                    lseek(fd, 0, SEEK_SET);
+
+                    ssize_t bytes_read;
+                    while ((bytes_read = read(fd, buffer, sizeof(buffer))) > 0)
+                    {
+                        size_t total_sent = 0;
+                        while (total_sent < bytes_read)
+                        {
+                            ssize_t bytes_sent = send(clientfd, buffer + total_sent, bytes_read - total_sent, 0);
+
+                            if (bytes_sent == -1)
+                            {
+                                if (errno == EINTR)
+                                {
+                                    continue;
+                                }
+
+                                perror("send() failed!");
+            
+                                break;
+                            }
+
+                            if (bytes_sent == 0)
+                            {
+                                break;
+                            }
+
+                            total_sent += bytes_sent;
+                        }
+
+                        if (total_sent < bytes_read)
+                        {
+                            break;
+                        }
+                    }
+                    if (bytes_read == -1 && errno != EINTR)
+                    {
+                        perror("reading from file failed!");
+                        break;
+                    }
+
                     continue;
                 }
                 else
                 {
-                    write(fd, &buffer[i], 1);
+                    packet_buffer[packet_size++] = buffer[i];
                 }
-            }
-
-            memset(&buffer, 0, 1024);
-
-            int bytes_read;
-            lseek(fd, 0, SEEK_SET);
-            while ((bytes_read = read(fd, buffer, 1024)) > 0)
-            {
-                if (send(clientfd, &buffer, bytes_read, 0) == -1)
-                {
-                    perror("send() failed!");
-                    break;
-                }
-            }
-            if (bytes_read == -1)
-            {
-                if (errno == EINTR)
-                    continue;
-
-                perror("reading from file failed!");
-
-                break;
             }
         }
 
         syslog(LOG_INFO, "Closed connection from %s", ip);
+
+        free(packet_buffer);
 
         close(clientfd);
     }
@@ -223,6 +302,9 @@ int main(int argc, char* argv[])
     close(fd);
     remove("/var/tmp/aesdsocketdata");
     close(sockfd);
-    freeaddrinfo(res);
+    // freeaddrinfo(res);
+    syslog(LOG_INFO, "Caught signal, exiting");
+    closelog();
+
     return 0;
 }
