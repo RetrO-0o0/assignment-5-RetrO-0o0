@@ -30,3 +30,9 @@ jobs:
             run : git submodule update --init --recursive
           - name: Run full test
             run: ./full-test.sh
+        env:
+          http_proxy: http://host.docker.internal:10808
+          https_proxy: http://host.docker.internal:10808
+          all_proxy: http://host.docker.internal:10808
+          no_proxy: localhost,127.0.0.0/8,::1
+
